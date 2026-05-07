@@ -1,0 +1,126 @@
+%% Bayesian Optimization — Düzeltilmiş Versiyon
+clear; clc; close all;
+
+%% --- PARAMETRELER ---
+lb     = -5;
+ub     =  5;
+n_init = 20;
+n_iter = 20;
+n_acq  = 500;
+
+%% --- KARA KUTU FONKSİYON ---
+f = @(x) sin(x)^3+7*cos(x);
+
+%% --- BAŞLANGIÇ VERİSİ ---
+X = lb + (ub-lb) * lhsdesign(n_init, 1);   % [n_init × 1]
+Y = arrayfun(f, X);                          % [n_init × 1]
+
+fprintf('iter |   x_next   |  f(x_next) |  f_best\n');
+fprintf('-----+------------+------------+---------\n');
+
+%% --- ANA BO DÖNGÜSÜ ---
+for iter = 1:n_iter
+
+    % 1. GP HİPERPARAMETRELERİ (her iter güncel X,Y ile)
+    l       = (ub - lb) / 3;
+    sigma_f = std(Y) + 1e-6;
+    sigma_n = 1e-3;
+
+    % 2. KERNEL MATRİSİ ve ALPHA
+    K     = rbf_kernel(X, X, l, sigma_f) + sigma_n^2 * eye(length(Y));
+    K_inv = inv(K + 1e-9 * eye(size(K,1)));
+    alpha = K_inv * Y;          % [n × 1]
+
+    % 3. ADAY NOKTALAR üzerinde GP TAHMİN
+    x_cand = linspace(lb, ub, n_acq)';   % [n_acq × 1]
+    [mu_cand, sigma_cand] = predict_gp(x_cand, X, alpha, K_inv, l, sigma_f);
+
+    % 4. EXPECTED IMPROVEMENT
+    f_best = min(Y);
+    EI     = compute_EI(mu_cand, sigma_cand, f_best, 0.01);
+
+    % 5. SONRAKİ NOKTA
+    [~, idx] = max(EI);
+    x_next   = x_cand(idx);
+    y_next   = f(x_next);
+
+    % 6. GÜNCELLE
+    X = [X; x_next];
+    Y = [Y; y_next];
+
+    fprintf(' %3d | %10.4f | %10.4f | %8.4f\n', iter, x_next, y_next, min(Y));
+end
+
+%% --- SONUÇ ---
+[f_opt, idx_opt] = min(Y);
+x_opt = X(idx_opt);
+fprintf('\nOptimum: x* = %.4f,  f(x*) = %.4f\n', x_opt, f_opt);
+
+%% --- GÖRSELLEŞTİRME ---
+% Son iterasyon GP modeli ile görselleştir
+l       = (ub - lb) / 3;
+sigma_f = std(Y) + 1e-6;
+sigma_n = 1e-3;
+K       = rbf_kernel(X, X, l, sigma_f) + sigma_n^2 * eye(length(Y));
+K_inv   = inv(K + 1e-9 * eye(size(K,1)));
+alpha   = K_inv * Y;
+
+x_plot = linspace(lb, ub, 300)';
+y_true = arrayfun(f, x_plot);
+[mu_plot, s_plot] = predict_gp(x_plot, X, alpha, K_inv, l, sigma_f);
+
+figure; hold on; grid on;
+fill([x_plot; flipud(x_plot)], ...
+     [mu_plot + 2*s_plot; flipud(mu_plot - 2*s_plot)], ...
+     [0.8 0.9 1], 'EdgeColor','none', 'FaceAlpha', 0.5);
+plot(x_plot, y_true,  'k-',  'LineWidth', 1.5, 'DisplayName', 'f(x) gerçek');
+plot(x_plot, mu_plot, 'b--', 'LineWidth', 1.2, 'DisplayName', 'GP ortalama μ(x)');
+plot(X, Y, 'ro', 'MarkerFaceColor','r', 'DisplayName', 'Değerlendirilen noktalar');
+plot(x_opt, f_opt, 'g*', 'MarkerSize', 14, 'LineWidth', 2, 'DisplayName', 'x* optimum');
+xlabel('x'); ylabel('f(x)');
+legend('Location','best');
+title('Bayesian Optimization — GP Surrogate + EI');
+
+%% =========================================================
+%%               YARDIMCI FONKSİYONLAR
+%% =========================================================
+
+function [mu, sigma] = predict_gp(X_test, X_train, alpha, K_inv, l, sigma_f)
+    % Boyut kontrolleri:
+    %   X_test  : [n_test  × 1]
+    %   X_train : [n_train × 1]
+    %   alpha   : [n_train × 1]
+    %   K_star  : [n_test  × n_train]  ← kritik boyut
+    
+    n_test = size(X_test, 1);
+    
+    K_star = rbf_kernel(X_test, X_train, l, sigma_f);  % [n_test × n_train]
+    
+    % μ*(x) = K_star · α,  boyut: [n_test×n_train] · [n_train×1] = [n_test×1]
+    mu = K_star * alpha;
+    
+    % σ²*(x) = k(x,x) − diag(K_star · K⁻¹ · K_starᵀ)
+    k_diag  = sigma_f^2 * ones(n_test, 1);
+    var_    = k_diag - sum((K_star * K_inv) .* K_star, 2);
+    var_    = max(var_, 0);   % sayısal negatifliği engelle
+    sigma   = sqrt(var_);
+end
+
+function K = rbf_kernel(X1, X2, l, sigma_f)
+    % X1: [n1 × d],  X2: [n2 × d]  →  K: [n1 × n2]
+    % k(x,x') = σ_f² · exp(−‖x−x'‖² / 2ℓ²)
+    
+    % Kare mesafe: ‖x₁−x₂‖² = ‖x₁‖² + ‖x₂‖² − 2·x₁·x₂ᵀ
+    D2 = sum(X1.^2, 2) ...          % [n1 × 1]
+       - 2 * (X1 * X2') ...         % [n1 × n2]
+       + sum(X2.^2, 2)';            % [1  × n2]  → broadcast
+    K = sigma_f^2 * exp(-D2 / (2 * l^2));
+end
+
+function EI = compute_EI(mu, sigma, f_best, xi)
+    % EI(x) = (f* − μ − ξ)·Φ(Z) + σ·φ(Z)
+    % Z = (f* − μ − ξ) / σ
+    Z  = (f_best - mu - xi) ./ (sigma + 1e-10);
+    EI = (f_best - mu - xi) .* normcdf(Z) + sigma .* normpdf(Z);
+    EI(sigma < 1e-10) = 0;
+end
